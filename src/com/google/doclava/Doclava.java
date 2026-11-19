@@ -19,6 +19,7 @@ package com.google.doclava;
 import static java.util.stream.Collectors.toList;
 
 import com.google.clearsilver.jsilver.JSilver;
+import com.google.clearsilver.jsilver.JSilverOptions;
 import com.google.clearsilver.jsilver.data.Data;
 import com.google.clearsilver.jsilver.resourceloader.ClassResourceLoader;
 import com.google.clearsilver.jsilver.resourceloader.CompositeResourceLoader;
@@ -1590,8 +1591,12 @@ public class Doclava implements Doclet {
 
     // Set up the data structures
     Converter.makeInfo(root);
+    ClassInfo.clearCaches();
+    sVisiblePackages = null;
+    clearPackageHdfCache();
 
     if (generateDocs) {
+      ClearPage.clearTemplateCache();
       ClearPage.addBundledTemplateDir("assets/customizations");
       ClearPage.addBundledTemplateDir("assets/templates");
 
@@ -1614,7 +1619,9 @@ public class Doclava implements Doclet {
       }
 
       ResourceLoader compositeResourceLoader = new CompositeResourceLoader(resourceLoaders);
-      jSilver = new JSilver(compositeResourceLoader);
+      jSilver =
+          new JSilver(
+              compositeResourceLoader, new JSilverOptions().setUseOutputBufferPool(true));
 
       if (!Doclava.readTemplateSettings()) {
         return false;
@@ -1649,6 +1656,7 @@ public class Doclava implements Doclet {
 
         // Apply details of federated documentation
         federationTagger.tagAll(Converter.rootClasses());
+        clearPackageHdfCache();
 
         // Files for proofreading
         if (proofreadFile != null) {
@@ -1931,88 +1939,47 @@ public class Doclava implements Doclet {
     return data;
   }
 
-  public static Data makePackageHDF() {
+  private static Data sCachedDocsPackagesHdf = null;
+  private static String sCachedReferenceApiLevels = null;
+
+  private static synchronized void clearPackageHdfCache() {
+    sCachedDocsPackagesHdf = null;
+    sCachedReferenceApiLevels = null;
+  }
+
+  public static synchronized Data makePackageHDF() {
     Data data = makeHDF();
-    Collection<ClassInfo> classes = Converter.rootClasses();
-
-    SortedMap<String, PackageInfo> sorted = new TreeMap<String, PackageInfo>();
-    for (ClassInfo cl : classes) {
-      PackageInfo pkg = cl.containingPackage();
-      String name;
-      if (pkg == null) {
-        name = "";
-      } else {
-        name = pkg.name();
-      }
-      sorted.put(name, pkg);
-    }
-
-    int i = 0;
-    for (Map.Entry<String, PackageInfo> entry : sorted.entrySet()) {
-      String s = entry.getKey();
-      PackageInfo pkg = entry.getValue();
-
-      if (pkg.isHiddenOrRemoved()) {
-        continue;
-      }
-      boolean allHiddenOrRemoved = true;
-      int pass = 0;
-      ClassInfo[] classesToCheck = null;
-      while (pass < 6) {
-        switch (pass) {
-          case 0:
-            classesToCheck = pkg.ordinaryClasses();
-            break;
-          case 1:
-            classesToCheck = pkg.enums();
-            break;
-          case 2:
-            classesToCheck = pkg.errors();
-            break;
-          case 3:
-            classesToCheck = pkg.exceptions();
-            break;
-          case 4:
-            classesToCheck = pkg.interfaces();
-            break;
-          case 5:
-            classesToCheck = pkg.annotations();
-            break;
-          default:
-            System.err.println("Error reading package: " + pkg.name());
-            break;
-        }
-        for (ClassInfo cl : classesToCheck) {
-          if (!cl.isHiddenOrRemoved()) {
-            allHiddenOrRemoved = false;
-            break;
-          }
-        }
-        if (!allHiddenOrRemoved) {
-          break;
-        }
-        pass++;
-      }
-      if (allHiddenOrRemoved) {
-        continue;
-      }
-      if(gmsRef){
-          data.setValue("reference.gms", "true");
-      } else if(gcmRef){
-          data.setValue("reference.gcm", "true");
+    PackageInfo[] packages = choosePackages();
+    if (packages.length > 0) {
+      if (gmsRef) {
+        data.setValue("reference.gms", "true");
+      } else if (gcmRef) {
+        data.setValue("reference.gcm", "true");
       }
       data.setValue("reference", "1");
-      if (METALAVA_API_SINCE) {
-        data.setValue("reference.apilevels", (pkg.getSince() != null) ? "1" : "0");
-      } else {
-        data.setValue("reference.apilevels", sinceTagger.hasVersions() ? "1" : "0");
+      if (sCachedDocsPackagesHdf == null) {
+        Data holder = jSilver.createData();
+        String apiLevels = "0";
+        for (int i = 0; i < packages.length; i++) {
+          PackageInfo pkg = packages[i];
+          if (METALAVA_API_SINCE) {
+            apiLevels = (pkg.getSince() != null) ? "1" : "0";
+          } else {
+            apiLevels = sinceTagger.hasVersions() ? "1" : "0";
+          }
+          holder.setValue("docs.packages." + i + ".name", pkg.name());
+          holder.setValue("docs.packages." + i + ".link", pkg.htmlPage());
+          holder.setValue("docs.packages." + i + ".since", pkg.getSince());
+          TagInfo.makeHDF(holder, "docs.packages." + i + ".shortDescr", pkg.firstSentenceTags());
+        }
+        Data packagesNode = holder.createChild("docs.packages");
+        ClassInfo.prewarmDataSubtree(packagesNode);
+        sCachedReferenceApiLevels = apiLevels;
+        sCachedDocsPackagesHdf = packagesNode;
       }
+      data.setValue("reference.apilevels", sCachedReferenceApiLevels);
       data.setValue("reference.artifacts", artifactTagger.hasArtifacts() ? "1" : "0");
-      data.setValue("docs.packages." + i + ".name", s);
-      data.setValue("docs.packages." + i + ".link", pkg.htmlPage());
-      data.setValue("docs.packages." + i + ".since", pkg.getSince());
-      TagInfo.makeHDF(data, "docs.packages." + i + ".shortDescr", pkg.firstSentenceTags());
-      i++;
+      ClassInfo.copyNodeViaSymlinks(data, "docs.packages", sCachedDocsPackagesHdf);
     }
 
     sinceTagger.writeVersionNames(data);
@@ -2057,7 +2024,7 @@ public class Doclava implements Doclet {
       }
 
       ResourceLoader loader = new FileSystemResourceLoader(f);
-      JSilver js = new JSilver(loader);
+      JSilver js = new JSilver(loader, new JSilverOptions().setUseOutputBufferPool(true));
       writeDirectory(f, "", js);
     }
   }
@@ -2073,7 +2040,7 @@ public class Doclava implements Doclet {
         }
 
         ResourceLoader loader = new FileSystemResourceLoader(f);
-        JSilver js = new JSilver(loader);
+        JSilver js = new JSilver(loader, new JSilverOptions().setUseOutputBufferPool(true));
         writeDirectory(f, outputPathResourcesDir, js);
       } catch(Exception e) {
         System.err.println("Could not copy resourcesdir: " + e);
@@ -2413,15 +2380,8 @@ public class Doclava implements Doclet {
   public static void writePackages(String filename) {
     Data data = makePackageHDF();
 
-    int i = 0;
     for (PackageInfo pkg : choosePackages()) {
       writePackage(pkg);
-
-      data.setValue("docs.packages." + i + ".name", pkg.name());
-      data.setValue("docs.packages." + i + ".link", pkg.htmlPage());
-      TagInfo.makeHDF(data, "docs.packages." + i + ".shortDescr", pkg.firstSentenceTags());
-
-      i++;
     }
 
     setPageTitle(data, "Package Index");
