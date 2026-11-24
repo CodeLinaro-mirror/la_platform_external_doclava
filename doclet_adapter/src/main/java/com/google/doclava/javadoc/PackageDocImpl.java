@@ -25,25 +25,34 @@
 
 package com.google.doclava.javadoc;
 
-import com.google.doclava.annotation.Unused;
 import com.google.doclava.annotation.Used;
 import com.sun.javadoc.AnnotationDesc;
 import com.sun.javadoc.AnnotationTypeDoc;
 import com.sun.javadoc.ClassDoc;
 import com.sun.javadoc.PackageDoc;
+import com.sun.source.doctree.DocCommentTree;
+import com.sun.source.util.DocTrees;
+import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Spliterator;
-import java.util.Spliterators;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
-import java.util.stream.StreamSupport;
-import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.util.ElementFilter;
+import javax.tools.FileObject;
+import javax.tools.JavaFileManager;
+import javax.tools.JavaFileManager.Location;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
 
 class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
 
@@ -59,6 +68,7 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     private ClassDoc[] enums;
     private ClassDoc[] interfaces;
     private AnnotationTypeDoc[] annotationTypes;
+    private AnnotationDesc[] annotations;
 
     protected PackageDocImpl(PackageElement e, Context context) {
         super(e, context);
@@ -68,6 +78,93 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     static PackageDocImpl create(PackageElement e, Context context) {
         var ret = context.caches.packages.computeIfAbsent(e, el -> new PackageDocImpl(el, context));
         return ret;
+    }
+
+    private boolean docCommentTreeInitialized;
+    private DocCommentTree docCommentTree;
+
+    @Override
+    protected DocCommentTree getDocCommentTree() {
+        if (!docCommentTreeInitialized) {
+            docCommentTreeInitialized = true;
+            DocTrees docTrees = context.environment.getDocTrees();
+            docCommentTree = docTrees.getDocCommentTree(packageElement);
+            if (docCommentTree == null) {
+                docCommentTree = findPackageHtmlCommentTree(docTrees);
+            }
+        }
+        return docCommentTree;
+    }
+
+    private DocCommentTree findPackageHtmlCommentTree(DocTrees docTrees) {
+        JavaFileManager fileManager = context.environment.getJavaFileManager();
+        if (fileManager == null) {
+            return null;
+        }
+        DocCommentTree tree =
+                findPackageHtmlInLocation(docTrees, fileManager, StandardLocation.SOURCE_PATH);
+        if (tree != null) {
+            return tree;
+        }
+        tree = findSiblingPackageHtml(docTrees, fileManager);
+        if (tree != null) {
+            return tree;
+        }
+        return findPackageHtmlInLocation(docTrees, fileManager, StandardLocation.CLASS_PATH);
+    }
+
+    private DocCommentTree findPackageHtmlInLocation(
+            DocTrees docTrees, JavaFileManager fileManager, Location location) {
+        if (!fileManager.hasLocation(location)) {
+            return null;
+        }
+        try {
+            FileObject packageHtml =
+                    fileManager.getFileForInput(location, qualifiedName(), "package.html");
+            return packageHtml == null ? null : docTrees.getDocCommentTree(packageHtml);
+        } catch (IOException | IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private DocCommentTree findSiblingPackageHtml(DocTrees docTrees, JavaFileManager fileManager) {
+        if (!(fileManager instanceof StandardJavaFileManager standardFileManager)) {
+            return null;
+        }
+        List<TypeElement> includedTypes = context.getIncludedTypes(packageElement);
+        if (includedTypes.isEmpty()) {
+            return null;
+        }
+        Set<File> visitedDirectories = new HashSet<>();
+        for (TypeElement typeElement : includedTypes) {
+            if (typeElement.getNestingKind() != NestingKind.TOP_LEVEL) {
+                continue;
+            }
+            var treePath = docTrees.getPath(typeElement);
+            if (treePath == null
+                    || treePath.getCompilationUnit() == null
+                    || treePath.getCompilationUnit().getSourceFile() == null) {
+                continue;
+            }
+            URI uri = treePath.getCompilationUnit().getSourceFile().toUri();
+            if ("file".equals(uri.getScheme())) {
+                File parentDirectory = new File(uri).getParentFile();
+                if (parentDirectory != null && visitedDirectories.add(parentDirectory)) {
+                    File packageHtml = new File(parentDirectory, "package.html");
+                    if (packageHtml.isFile()) {
+                        var fileObjects =
+                                standardFileManager.getJavaFileObjects(packageHtml).iterator();
+                        if (fileObjects.hasNext()) {
+                            DocCommentTree tree = docTrees.getDocCommentTree(fileObjects.next());
+                            if (tree != null) {
+                                return tree;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     @Override
@@ -80,19 +177,12 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
             return allClassesFiltered;
         }
 
+        Stream<TypeElement> types =
+                filter ? context.getIncludedTypes(packageElement).stream() : allEnclosedTypes();
         List<ClassDocImpl> classes =
-                filterEnclosedElements(e -> e.getKind() == ElementKind.CLASS ||
-                        e.getKind() == ElementKind.INTERFACE ||
-                        e.getKind() == ElementKind.ENUM ||
-                        e.getKind() == ElementKind.ANNOTATION_TYPE)
-                .filter(e -> !filter || context.environment.isSelected(e))
-                .map(e -> {
-                    if (e.getKind() == ElementKind.ANNOTATION_TYPE) {
-                        return AnnotationTypeDocImpl.create((TypeElement) e, context);
-                    }
-                    return ClassDocImpl.create((TypeElement) e, context);
-                })
-                .toList();
+                types.filter(e -> e.getKind().isClass() || e.getKind().isInterface())
+                        .map(e -> ClassDocImpl.create(e, context))
+                        .toList();
 
         if (filter) {
             return allClassesFiltered = classes.toArray(ClassDoc[]::new);
@@ -107,20 +197,31 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
         return allClasses(true);
     }
 
-    private Stream<Element> filterEnclosedElements(Predicate<Element> predicate) {
-        EnclosedElementsIterator it = new EnclosedElementsIterator(packageElement);
-        return StreamSupport
-                .stream(Spliterators.spliteratorUnknownSize(it, Spliterator.ORDERED), false)
-                .filter(context.environment::isIncluded)
-                .filter(predicate);
+    private Stream<TypeElement> filterIncludedTypes(Predicate<TypeElement> predicate) {
+        return context.getIncludedTypes(packageElement).stream().filter(predicate);
+    }
+
+    private Stream<TypeElement> allEnclosedTypes() {
+        List<TypeElement> result = new ArrayList<>();
+        Deque<TypeElement> queue =
+                new ArrayDeque<>(ElementFilter.typesIn(packageElement.getEnclosedElements()));
+        while (!queue.isEmpty()) {
+            TypeElement current = queue.pop();
+            if (!context.isSynthetic(current)) {
+                result.add(current);
+            }
+            queue.addAll(ElementFilter.typesIn(current.getEnclosedElements()));
+        }
+        return result.stream();
     }
 
     @Override
     @Used(implemented = true)
     public ClassDoc[] ordinaryClasses() {
         if (ordinaryClasses == null) {
-            ordinaryClasses = filterEnclosedElements(e -> e.getKind() == ElementKind.CLASS)
-                    .map(e -> ClassDocImpl.create((TypeElement) e, context))
+            ordinaryClasses = filterIncludedTypes(
+                    e -> e.getKind() == ElementKind.CLASS || e.getKind() == ElementKind.RECORD)
+                    .map(e -> ClassDocImpl.create(e, context))
                     .filter(cls -> !cls.isError() && !cls.isException())
                     .toArray(ClassDocImpl[]::new);
         }
@@ -131,8 +232,8 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     @Used(implemented = true)
     public ClassDoc[] exceptions() {
         if (exceptions == null) {
-            exceptions = filterEnclosedElements(e -> e.getKind() == ElementKind.CLASS)
-                    .map(element -> ClassDocImpl.create((TypeElement) element, context))
+            exceptions = filterIncludedTypes(e -> e.getKind() == ElementKind.CLASS)
+                    .map(element -> ClassDocImpl.create(element, context))
                     .filter(ClassDocImpl::isException)
                     .toArray(ClassDocImpl[]::new);
         }
@@ -143,8 +244,8 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     @Used(implemented = true)
     public ClassDoc[] errors() {
         if (errors == null) {
-            errors = filterEnclosedElements(e -> e.getKind() == ElementKind.CLASS)
-                    .map(element -> ClassDocImpl.create((TypeElement) element, context))
+            errors = filterIncludedTypes(e -> e.getKind() == ElementKind.CLASS)
+                    .map(element -> ClassDocImpl.create(element, context))
                     .filter(ClassDocImpl::isError)
                     .toArray(ClassDocImpl[]::new);
         }
@@ -155,8 +256,8 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     @Used(implemented = true)
     public ClassDoc[] enums() {
         if (enums == null) {
-            enums = filterEnclosedElements(e -> e.getKind() == ElementKind.ENUM)
-                    .map(element -> ClassDocImpl.create((TypeElement) element, context))
+            enums = filterIncludedTypes(e -> e.getKind() == ElementKind.ENUM)
+                    .map(element -> ClassDocImpl.create(element, context))
                     .toArray(ClassDocImpl[]::new);
         }
         return enums;
@@ -166,8 +267,8 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     @Used(implemented = true)
     public ClassDoc[] interfaces() {
         if (interfaces == null) {
-            interfaces = filterEnclosedElements(e -> e.getKind() == ElementKind.INTERFACE)
-                    .map(element -> ClassDocImpl.create((TypeElement) element, context))
+            interfaces = filterIncludedTypes(e -> e.getKind() == ElementKind.INTERFACE)
+                    .map(element -> ClassDocImpl.create(element, context))
                     .toArray(ClassDocImpl[]::new);
         }
         return interfaces;
@@ -177,18 +278,26 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
     @Used(implemented = true)
     public AnnotationTypeDoc[] annotationTypes() {
         if (annotationTypes == null) {
-            annotationTypes = filterEnclosedElements(
+            annotationTypes = filterIncludedTypes(
                     e -> e.getKind() == ElementKind.ANNOTATION_TYPE)
-                    .map(element -> AnnotationTypeDocImpl.create((TypeElement) element, context))
+                    .map(element -> AnnotationTypeDocImpl.create(element, context))
                     .toArray(AnnotationTypeDocImpl[]::new);
         }
         return annotationTypes;
     }
 
     @Override
-    @Unused
+    @Used(implemented = true)
     public AnnotationDesc[] annotations() {
-        throw new UnsupportedOperationException("not yet implemented");
+        if (annotations == null) {
+            annotations = packageElement.getAnnotationMirrors()
+                    .stream()
+                    // b/270334687: Filter out elements that are not ANNOTATION_TYPE
+                    .filter(am -> ((TypeElement) am.getAnnotationType().asElement()).getKind() == ElementKind.ANNOTATION_TYPE)
+                    .map(am -> new AnnotationDescImpl(am, context))
+                    .toArray(AnnotationDesc[]::new);
+        }
+        return annotations;
     }
 
     @Override
@@ -220,28 +329,5 @@ class PackageDocImpl extends DocImpl<PackageElement> implements PackageDoc {
             qualifiedName = packageElement.getQualifiedName().toString();
         }
         return qualifiedName;
-    }
-
-    private static final class EnclosedElementsIterator implements Iterator<Element> {
-
-        private final Deque<Element> queue;
-
-        public EnclosedElementsIterator(Element element) {
-            this.queue = new ArrayDeque<>(element.getEnclosedElements());
-        }
-
-        @Override
-        public boolean hasNext() {
-            return !queue.isEmpty();
-        }
-
-        @Override
-        public Element next() {
-            Element current = queue.pop();
-            if (!current.getEnclosedElements().isEmpty()) {
-                queue.addAll(current.getEnclosedElements());
-            }
-            return current;
-        }
     }
 }

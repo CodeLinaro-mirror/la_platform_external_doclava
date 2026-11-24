@@ -17,6 +17,7 @@
 package com.google.doclava;
 
 import com.google.doclava.apicheck.ApiInfo;
+import com.sun.javadoc.AnnotatedType;
 import com.sun.javadoc.AnnotationDesc;
 import com.sun.javadoc.AnnotationTypeDoc;
 import com.sun.javadoc.AnnotationTypeElementDoc;
@@ -117,7 +118,7 @@ public class Converter {
   }
 
   public static Collection<ClassInfo> allClasses() {
-    return (Collection<ClassInfo>) mClasses.all();
+    return new ArrayList<ClassInfo>((Collection<ClassInfo>) mClasses.all());
   }
 
   private static final MethodDoc[] EMPTY_METHOD_DOC = new MethodDoc[0];
@@ -587,6 +588,13 @@ public class Converter {
   };
 
   private static TypeInfo obtainType(Type o) {
+    while (o != null) {
+      AnnotatedType annotated = o.asAnnotatedType();
+      if (annotated == null) {
+        break;
+      }
+      o = annotated.underlyingType();
+    }
     return (TypeInfo) mTypes.obtain(o);
   }
 
@@ -712,7 +720,10 @@ public class Converter {
     }
   };
 
-  private static AnnotationInstanceInfo[] convertAnnotationInstances(AnnotationDesc[] orig) {
+  static AnnotationInstanceInfo[] convertAnnotationInstances(AnnotationDesc[] orig) {
+    if (orig == null) {
+      return new AnnotationInstanceInfo[0];
+    }
     int len = orig.length;
     AnnotationInstanceInfo[] out = new AnnotationInstanceInfo[len];
     for (int i = 0; i < len; i++) {

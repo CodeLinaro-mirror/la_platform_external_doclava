@@ -86,6 +86,9 @@ class ClassDocImpl extends ProgramElementDocImpl<TypeElement> implements ClassDo
     }
 
     static ClassDocImpl create(TypeElement e, Context context) {
+        if (e.getKind() == ElementKind.ANNOTATION_TYPE) {
+            return AnnotationTypeDocImpl.create(e, context);
+        }
         return context.caches.classes.computeIfAbsent(e, el -> new ClassDocImpl(el, context));
     }
 
@@ -197,10 +200,24 @@ class ClassDocImpl extends ProgramElementDocImpl<TypeElement> implements ClassDo
         return qualifiedName;
     }
 
+    boolean included;
+
     @Override
     @Used(implemented = true)
     public boolean isIncluded() {
-        return context.environment.isIncluded(typeElement);
+        if (included) {
+            return true;
+        }
+        if (context.shouldDocument(typeElement)) {
+            if (containingPackage().isIncluded()) {
+                return included = true;
+            }
+            ClassDoc outer = containingClass();
+            if (outer != null && outer.isIncluded()) {
+                return included = true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -483,10 +500,8 @@ class ClassDocImpl extends ProgramElementDocImpl<TypeElement> implements ClassDo
     private ClassDoc[] getInnerClasses(boolean filter) {
         return ElementFilter.typesIn(typeElement.getEnclosedElements())
                 .stream()
-                .filter(te -> te.getNestingKind() == NestingKind.MEMBER &&
-                        (te.getKind() == ElementKind.CLASS || te.getKind() == ElementKind.INTERFACE)
-                )
-                .filter(te -> !filter || context.environment.isSelected(te))
+                .filter(te -> te.getNestingKind() == NestingKind.MEMBER)
+                .filter(te -> !filter || context.isVisible(te))
                 .map(te -> ClassDocImpl.create(te, context))
                 .toArray(ClassDoc[]::new);
     }

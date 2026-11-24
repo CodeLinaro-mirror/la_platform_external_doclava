@@ -85,7 +85,7 @@ public class PackageInfo extends DocInfo implements ContainerInfo {
   @Override
   public boolean isHidden() {
     if (mHidden == null) {
-      if (hasHideComment()) {
+      if (hasHideComment() || hasHideAnnotation()) {
         // We change the hidden value of the package if a class wants to be not hidden.
         ClassInfo[][] types = new ClassInfo[][] { annotations(), interfaces(), ordinaryClasses(),
             enums(), exceptions() };
@@ -154,6 +154,29 @@ public class PackageInfo extends DocInfo implements ContainerInfo {
       }
     }
     return mHiddenByComment;
+  }
+
+  public boolean hasHideAnnotation() {
+    if (Doclava.checkLevel(Doclava.SHOW_HIDDEN)) {
+      return false;
+    }
+    if (mHasHideAnnotation == null) {
+      boolean hasHide = false;
+      if (mPackage != null && !Doclava.hideAnnotations.isEmpty()) {
+        AnnotationDesc[] packageAnnotations = mPackage.annotations();
+        if (packageAnnotations != null) {
+          for (AnnotationDesc annotation : packageAnnotations) {
+            AnnotationTypeDoc type = annotation.annotationType();
+            if (type != null && Doclava.hideAnnotations.contains(type.qualifiedName())) {
+              hasHide = true;
+              break;
+            }
+          }
+        }
+      }
+      mHasHideAnnotation = hasHide;
+    }
+    return mHasHideAnnotation;
   }
 
   public boolean hasRemovedComment() {
@@ -307,6 +330,7 @@ public class PackageInfo extends DocInfo implements ContainerInfo {
 
   private Boolean mHidden = null;
   private Boolean mHiddenByComment = null;
+  private Boolean mHasHideAnnotation = null;
   private Boolean mRemoved = null;
   private Boolean mRemovedByComment = null;
   private String mName;

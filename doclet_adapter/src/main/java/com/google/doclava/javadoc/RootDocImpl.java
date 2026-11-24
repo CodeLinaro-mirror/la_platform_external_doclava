@@ -32,9 +32,10 @@ import com.sun.javadoc.PackageDoc;
 import com.sun.javadoc.RootDoc;
 import com.sun.javadoc.SourcePosition;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import javax.lang.model.element.Element;
-import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.TypeElement;
@@ -48,44 +49,46 @@ import jdk.javadoc.doclet.DocletEnvironment;
  */
 public class RootDocImpl extends DocImpl<Element> implements RootDoc {
 
+    private final List<ClassDoc> includedClasses = new ArrayList<>();
+    private final Set<ClassDocImpl> includedSet = new LinkedHashSet<>();
     private ClassDoc[] classes;
 
     public RootDocImpl(DocletEnvironment environment) {
         super(null, new Context(environment));
 
-        for (var e : environment.getSpecifiedElements()) {
+        for (var e : environment.getIncludedElements()) {
             switch (e.getKind()) {
-                case CLASS, INTERFACE, ENUM, ANNOTATION_TYPE -> addClass((TypeElement) e);
+                case CLASS, INTERFACE, ENUM, ANNOTATION_TYPE, RECORD -> {
+                    TypeElement te = (TypeElement) e;
+                    if (te.getNestingKind() == NestingKind.TOP_LEVEL) {
+                        addIncludedClasses(te);
+                    }
+                }
                 case PACKAGE -> PackageDocImpl.create((PackageElement) e, context);
-                case RECORD -> throw new UnsupportedOperationException(
-                        "records are not yet supported.");
-                case MODULE -> throw new UnsupportedOperationException(
-                        "modules are not yet supported.");
+                case MODULE -> {}
                 default -> throw new UnsupportedOperationException(
                         "Not yet supported top-level TypeElement kind:" + e.getKind());
             }
         }
     }
 
-    private void addClass(TypeElement c) {
-        switch (c.getKind()) {
-            case CLASS, ENUM, INTERFACE -> ClassDocImpl.create(c, context);
-            case ANNOTATION_TYPE -> AnnotationTypeDocImpl.create(c, context);
-            default -> throw new UnsupportedOperationException(
-                    "Unexpected element kind:" + c.getKind());
+    private void addIncludedClasses(TypeElement te) {
+        // Intentionally stop without descending into enclosed types when te is not documented,
+        // matching legacy ClassDocImpl.addAllClasses(list, /* filtered= */ true). Public static
+        // nested types inside package-private classes are still discovered when referenced via
+        // ClassDoc.innerClasses() and marked included by ClassDocImpl.isIncluded() when their
+        // containing package is included.
+        if (!context.shouldDocument(te)) {
+            return;
         }
-        // Initialize nested
-        // TODO: Need to ensure this is needed!
-        ElementFilter.typesIn(c.getEnclosedElements())
-                .stream()
-                .filter(te -> te.getNestingKind() == NestingKind.MEMBER)
-                .forEach(te -> {
-                    if (te.getKind() == ElementKind.ANNOTATION_TYPE) {
-                        AnnotationTypeDocImpl.create(te, context);
-                    } else {
-                        ClassDocImpl.create(te, context);
-                    }
-                });
+        ClassDocImpl cls = ClassDocImpl.create(te, context);
+        cls.included = true;
+        if (includedSet.add(cls)) {
+            includedClasses.add(cls);
+            for (TypeElement nested : ElementFilter.typesIn(te.getEnclosedElements())) {
+                addIncludedClasses(nested);
+            }
+        }
     }
 
     @Override
@@ -110,9 +113,7 @@ public class RootDocImpl extends DocImpl<Element> implements RootDoc {
     @Used(implemented = true)
     public ClassDoc[] classes() {
         if (classes == null) {
-            List<ClassDoc> classesAndAnnotations = new ArrayList<>(context.caches.classes.values());
-            classesAndAnnotations.addAll(context.caches.annotations.values());
-            classes = classesAndAnnotations.toArray(ClassDoc[]::new);
+            classes = includedClasses.toArray(ClassDoc[]::new);
         }
         return classes;
     }
